@@ -1,52 +1,27 @@
-/* Copyright 2021 the SumatraPDF project authors (see AUTHORS file).
+/* Copyright 2022 the SumatraPDF project authors (see AUTHORS file).
    License: GPLv3 */
 
-#include "utils/BaseUtil.h"
-#include "utils/WinUtil.h"
-#include <UIAutomationCore.h>
-#include <UIAutomationCoreApi.h>
-#include <OleAcc.h>
-#include "utils/ScopedWin.h"
+#include "base/Base.h"
+#include "base/Win.h"
 
-#include "wingui/TreeModel.h"
-#include "DisplayMode.h"
-#include "Controller.h"
+#include "gui/UIModels.h"
+
+#include "Settings.h"
+#include "DocController.h"
 #include "EngineBase.h"
-#include "SettingsStructs.h"
-#include "EngineCreate.h"
 #include "DisplayModel.h"
-#include "uia/PageProvider.h"
-#include "uia/Constants.h"
+#include "uia/Common.h"
 #include "uia/DocumentProvider.h"
 #include "uia/Provider.h"
-#include "TextSelection.h"
+#include "uia/PageProvider.h"
 
 SumatraUIAutomationPageProvider::SumatraUIAutomationPageProvider(int pageNum, HWND canvasHwnd, DisplayModel* dm,
                                                                  SumatraUIAutomationDocumentProvider* root)
-    : refCount(1),
-      pageNum(pageNum),
-      canvasHwnd(canvasHwnd),
-      dm(dm),
-      root(root),
-      sibling_prev(nullptr),
-      sibling_next(nullptr),
-      released(false) {
+    : refCount(1), pageNum(pageNum), canvasHwnd(canvasHwnd), dm(dm), root(root), released(false) {
     // root->AddRef(); Don't add refs to our parent & owner.
 }
 
 SumatraUIAutomationPageProvider::~SumatraUIAutomationPageProvider() = default;
-
-int SumatraUIAutomationPageProvider::GetPageNum() const {
-    return pageNum;
-}
-
-SumatraUIAutomationPageProvider* SumatraUIAutomationPageProvider::GetNextPage() {
-    return sibling_next;
-}
-
-SumatraUIAutomationPageProvider* SumatraUIAutomationPageProvider::GetPreviousPage() {
-    return sibling_prev;
-}
 
 HRESULT STDMETHODCALLTYPE SumatraUIAutomationPageProvider::QueryInterface(REFIID riid, void** ppv) {
     static const QITAB qit[] = {QITABENT(SumatraUIAutomationPageProvider, IRawElementProviderSimple),
@@ -57,16 +32,11 @@ HRESULT STDMETHODCALLTYPE SumatraUIAutomationPageProvider::QueryInterface(REFIID
 }
 
 ULONG STDMETHODCALLTYPE SumatraUIAutomationPageProvider::AddRef() {
-    return InterlockedIncrement(&refCount);
+    return AtomicIntInc(&refCount);
 }
 
 ULONG STDMETHODCALLTYPE SumatraUIAutomationPageProvider::Release() {
-    LONG res = InterlockedDecrement(&refCount);
-    CrashIf(res < 0);
-    if (0 == res) {
-        delete this;
-    }
-    return res;
+    return ComRelease(&refCount, [this] { delete this; });
 }
 
 HRESULT STDMETHODCALLTYPE SumatraUIAutomationPageProvider::Navigate(enum NavigateDirection direction,
@@ -77,14 +47,14 @@ HRESULT STDMETHODCALLTYPE SumatraUIAutomationPageProvider::Navigate(enum Navigat
 
     // disallow traverse if we are lingering
     if (released) {
-        return E_FAIL;
+        return UIA_E_ELEMENTNOTAVAILABLE;
     }
 
     *pRetVal = nullptr;
     if (direction == NavigateDirection_PreviousSibling) {
-        *pRetVal = sibling_prev;
+        *pRetVal = root->GetPage(pageNum - 1);
     } else if (direction == NavigateDirection_NextSibling) {
-        *pRetVal = sibling_next;
+        *pRetVal = root->GetPage(pageNum + 1);
     } else if (direction == NavigateDirection_FirstChild || direction == NavigateDirection_LastChild) {
         // do nothing
     } else if (direction == NavigateDirection_Parent) {
@@ -100,34 +70,11 @@ HRESULT STDMETHODCALLTYPE SumatraUIAutomationPageProvider::Navigate(enum Navigat
 }
 
 HRESULT STDMETHODCALLTYPE SumatraUIAutomationPageProvider::GetRuntimeId(SAFEARRAY** pRetVal) {
-    if (pRetVal == nullptr) {
-        return E_POINTER;
-    }
-
-    SAFEARRAY* psa = SafeArrayCreateVector(VT_I4, 0, 2);
-    if (!psa) {
-        return E_OUTOFMEMORY;
-    }
-
-    // RuntimeID magic, use hwnd to differentiate providers of different windows
-    int rId[] = {(int)canvasHwnd, SUMATRA_UIA_PAGE_RUNTIME_ID(pageNum)};
-    for (LONG i = 0; i < 2; i++) {
-        HRESULT hr = SafeArrayPutElement(psa, &i, (void*)&(rId[i]));
-        CrashIf(FAILED(hr));
-    }
-
-    *pRetVal = psa;
-    return S_OK;
+    return UiaMakeRuntimeId(canvasHwnd, kSumatraUiaPageRuntimeId(pageNum), pRetVal);
 }
 
 HRESULT STDMETHODCALLTYPE SumatraUIAutomationPageProvider::GetEmbeddedFragmentRoots(SAFEARRAY** pRetVal) {
-    if (pRetVal == nullptr) {
-        return E_POINTER;
-    }
-
-    // no other roots => return nullptr
-    *pRetVal = nullptr;
-    return S_OK;
+    return UiaReturnNull(pRetVal);
 }
 
 HRESULT STDMETHODCALLTYPE SumatraUIAutomationPageProvider::SetFocus() {
@@ -140,7 +87,7 @@ HRESULT STDMETHODCALLTYPE SumatraUIAutomationPageProvider::get_BoundingRectangle
     }
 
     if (released) {
-        return E_FAIL;
+        return UIA_E_ELEMENTNOTAVAILABLE;
     }
 
     // some engines might not support GetPageInfo
@@ -149,11 +96,10 @@ HRESULT STDMETHODCALLTYPE SumatraUIAutomationPageProvider::get_BoundingRectangle
         return E_FAIL;
     }
 
-    RECT canvasRect;
-    GetWindowRect(canvasHwnd, &canvasRect);
+    Point tl = HwndClientToScreen(canvasHwnd, page->pageOnScreen.TL());
 
-    pRetVal->left = canvasRect.left + page->pageOnScreen.x;
-    pRetVal->top = canvasRect.top + page->pageOnScreen.y;
+    pRetVal->left = tl.x;
+    pRetVal->top = tl.y;
     pRetVal->width = page->pageOnScreen.dx;
     pRetVal->height = page->pageOnScreen.dy;
 
@@ -162,7 +108,7 @@ HRESULT STDMETHODCALLTYPE SumatraUIAutomationPageProvider::get_BoundingRectangle
 
 HRESULT STDMETHODCALLTYPE SumatraUIAutomationPageProvider::get_FragmentRoot(IRawElementProviderFragmentRoot** pRetVal) {
     if (released) {
-        return E_FAIL;
+        return UIA_E_ELEMENTNOTAVAILABLE;
     }
 
     // let our parent to handle this
@@ -190,12 +136,12 @@ HRESULT STDMETHODCALLTYPE SumatraUIAutomationPageProvider::GetPropertyValue(PROP
     }
 
     if (propertyId == UIA_NamePropertyId) {
-        pRetVal->vt = VT_BSTR;
-        pRetVal->bstrVal = SysAllocString(AutoFreeWstr(str::Format(L"Page %d", pageNum)));
-        return S_OK;
+        TempStr s = fmt("Page %d", pageNum);
+        return UiaSetBstr(pRetVal, CWStrTemp(s));
     } else if (propertyId == UIA_IsValuePatternAvailablePropertyId) {
+        // VARIANT_TRUE (-1), not TRUE (1) - see DocumentProvider::GetPropertyValue
         pRetVal->vt = VT_BOOL;
-        pRetVal->boolVal = TRUE;
+        pRetVal->boolVal = VARIANT_TRUE;
         return S_OK;
     }
 
@@ -205,19 +151,11 @@ HRESULT STDMETHODCALLTYPE SumatraUIAutomationPageProvider::GetPropertyValue(PROP
 
 HRESULT STDMETHODCALLTYPE
 SumatraUIAutomationPageProvider::get_HostRawElementProvider(IRawElementProviderSimple** pRetVal) {
-    if (pRetVal == nullptr) {
-        return E_POINTER;
-    }
-    *pRetVal = nullptr;
-    return S_OK;
+    return UiaReturnNull(pRetVal);
 }
 
 HRESULT STDMETHODCALLTYPE SumatraUIAutomationPageProvider::get_ProviderOptions(ProviderOptions* pRetVal) {
-    if (pRetVal == nullptr) {
-        return E_POINTER;
-    }
-    *pRetVal = ProviderOptions_ServerSideProvider;
-    return S_OK;
+    return UiaProviderOptions(pRetVal);
 }
 
 HRESULT STDMETHODCALLTYPE SumatraUIAutomationPageProvider::SetValue(__unused LPCWSTR val) {
@@ -229,17 +167,18 @@ HRESULT STDMETHODCALLTYPE SumatraUIAutomationPageProvider::get_Value(BSTR* pRetV
         return E_POINTER;
     }
     if (released) {
-        return E_FAIL;
+        return UIA_E_ELEMENTNOTAVAILABLE;
     }
 
-    const WCHAR* pageContent = dm->textCache->GetTextForPage(pageNum);
-    if (!pageContent) {
+    Str pageContent = dm->GetEngine()->GetTextForPage(pageNum);
+    if (len(pageContent) == 0) {
         *pRetVal = nullptr;
         return S_OK;
     }
 
-    *pRetVal = SysAllocString(pageContent);
-    return S_OK;
+    TempWStr pageContentW = ToWStrTemp(pageContent);
+    *pRetVal = SysAllocString(pageContentW.s);
+    return *pRetVal ? S_OK : E_OUTOFMEMORY;
 }
 
 HRESULT STDMETHODCALLTYPE SumatraUIAutomationPageProvider::get_IsReadOnly(BOOL* pRetVal) {

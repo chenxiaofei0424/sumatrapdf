@@ -1,10 +1,12 @@
-/* Copyright 2021 the SumatraPDF project authors (see AUTHORS file).
+/* Copyright 2022 the SumatraPDF project authors (see AUTHORS file).
    License: GPLv3 */
 
-const int SUMATRA_UIA_STARTPAGE_RUNTIME_ID = 1;
-const int SUMATRA_UIA_DOCUMENT_RUNTIME_ID = 2;
+constexpr int kSumatraUiaStartPageRuntimeId = 1;
+constexpr int kSumatraUiaDocumentRuntimeId = 2;
 
-#define SUMATRA_UIA_PAGE_RUNTIME_ID(X) (100 + (X))
+constexpr int kSumatraUiaPageRuntimeId(int pageNum) {
+    return 100 + pageNum;
+}
 
 struct DisplayModel;
 class SumatraUIAutomationStartPageProvider;
@@ -13,7 +15,7 @@ class SumatraUIAutomationDocumentProvider;
 class SumatraUIAutomationProvider : public IRawElementProviderSimple,
                                     public IRawElementProviderFragment,
                                     public IRawElementProviderFragmentRoot {
-    LONG refCount;
+    AtomicInt refCount;
 
     HWND canvasHwnd;
     SumatraUIAutomationStartPageProvider* startpage;
@@ -21,6 +23,8 @@ class SumatraUIAutomationProvider : public IRawElementProviderSimple,
 
   public:
     explicit SumatraUIAutomationProvider(HWND hwnd);
+    SumatraUIAutomationProvider(const SumatraUIAutomationProvider&) = delete;
+    SumatraUIAutomationProvider& operator=(const SumatraUIAutomationProvider&) = delete;
 
   private: // ensure no accidental destruction of this class and bypassing refcounting
     ~SumatraUIAutomationProvider();

@@ -1,11 +1,11 @@
-/* Copyright 2021 the SumatraPDF project authors (see AUTHORS file).
+/* Copyright 2022 the SumatraPDF project authors (see AUTHORS file).
    License: GPLv3 */
 
 struct TextSelection;
 class SumatraUIAutomationDocumentProvider;
 
 class SumatraUIAutomationTextRange : public ITextRangeProvider {
-    LONG refCount;
+    AtomicInt refCount;
 
     // used for getting dm and document state (== is document closed == dm is invalid)
     // text range will hold reference to document to prevent it from being removed
@@ -17,21 +17,19 @@ class SumatraUIAutomationTextRange : public ITextRangeProvider {
     int startGlyph, endGlyph;
 
   public:
-    // creates empty range
     SumatraUIAutomationTextRange(SumatraUIAutomationDocumentProvider* document);
-    // creates range containing the given page
     SumatraUIAutomationTextRange(SumatraUIAutomationDocumentProvider* document, int pageNum);
-    // creates range containing the given TextSelection range
     SumatraUIAutomationTextRange(SumatraUIAutomationDocumentProvider* document, TextSelection* range);
-    // creates a copy of give range
     SumatraUIAutomationTextRange(const SumatraUIAutomationTextRange&);
     SumatraUIAutomationTextRange& operator=(const SumatraUIAutomationTextRange&) = delete;
 
     ~SumatraUIAutomationTextRange();
 
     bool operator==(const SumatraUIAutomationTextRange&) const;
+    SumatraUIAutomationTextRange* SameDocRange(ITextRangeProvider* range);
 
     void SetToDocumentRange();
+    void SetToDegenerateAt(int pageNo, int glyphIdx);
     void SetToNullRange();
     bool IsNullRange() const;
     bool IsEmptyRange() const;
@@ -47,32 +45,30 @@ class SumatraUIAutomationTextRange : public ITextRangeProvider {
     int FindPreviousLineEndpoint(int pageno, int idx, bool dontReturnInitial = false);
     int FindNextLineEndpoint(int pageno, int idx, bool dontReturnInitial = false);
 
-    // IUnknown
-    HRESULT STDMETHODCALLTYPE QueryInterface(const IID&, void**);
-    ULONG STDMETHODCALLTYPE AddRef();
-    ULONG STDMETHODCALLTYPE Release();
+    HRESULT STDMETHODCALLTYPE QueryInterface(const IID&, void**) override;
+    ULONG STDMETHODCALLTYPE AddRef() override;
+    ULONG STDMETHODCALLTYPE Release() override;
 
-    // ITextRangeProvider
-    HRESULT STDMETHODCALLTYPE Clone(ITextRangeProvider** clonedRange);
-    HRESULT STDMETHODCALLTYPE Compare(ITextRangeProvider* range, BOOL* areSame);
+    HRESULT STDMETHODCALLTYPE Clone(ITextRangeProvider** clonedRange) override;
+    HRESULT STDMETHODCALLTYPE Compare(ITextRangeProvider* range, BOOL* areSame) override;
     HRESULT STDMETHODCALLTYPE CompareEndpoints(enum TextPatternRangeEndpoint srcEndPoint, ITextRangeProvider* range,
-                                               enum TextPatternRangeEndpoint targetEndPoint, int* compValue);
-    HRESULT STDMETHODCALLTYPE ExpandToEnclosingUnit(enum TextUnit textUnit);
+                                               enum TextPatternRangeEndpoint targetEndPoint, int* compValue) override;
+    HRESULT STDMETHODCALLTYPE ExpandToEnclosingUnit(enum TextUnit textUnit) override;
     HRESULT STDMETHODCALLTYPE FindAttribute(TEXTATTRIBUTEID attr, VARIANT val, BOOL backward,
-                                            ITextRangeProvider** found);
-    HRESULT STDMETHODCALLTYPE FindText(BSTR text, BOOL backward, BOOL ignoreCase, ITextRangeProvider** found);
-    HRESULT STDMETHODCALLTYPE GetAttributeValue(TEXTATTRIBUTEID attr, VARIANT* value);
-    HRESULT STDMETHODCALLTYPE GetBoundingRectangles(SAFEARRAY** boundingRects);
-    HRESULT STDMETHODCALLTYPE GetEnclosingElement(IRawElementProviderSimple** enclosingElement);
-    HRESULT STDMETHODCALLTYPE GetText(int maxLength, BSTR* text);
-    HRESULT STDMETHODCALLTYPE Move(enum TextUnit unit, int count, int* moved);
+                                            ITextRangeProvider** found) override;
+    HRESULT STDMETHODCALLTYPE FindText(BSTR text, BOOL backward, BOOL ignoreCase, ITextRangeProvider** found) override;
+    HRESULT STDMETHODCALLTYPE GetAttributeValue(TEXTATTRIBUTEID attr, VARIANT* value) override;
+    HRESULT STDMETHODCALLTYPE GetBoundingRectangles(SAFEARRAY** boundingRects) override;
+    HRESULT STDMETHODCALLTYPE GetEnclosingElement(IRawElementProviderSimple** enclosingElement) override;
+    HRESULT STDMETHODCALLTYPE GetText(int maxLength, BSTR* text) override;
+    HRESULT STDMETHODCALLTYPE Move(enum TextUnit unit, int count, int* moved) override;
     HRESULT STDMETHODCALLTYPE MoveEndpointByUnit(TextPatternRangeEndpoint endpoint, TextUnit unit, int count,
-                                                 int* moved);
+                                                 int* moved) override;
     HRESULT STDMETHODCALLTYPE MoveEndpointByRange(TextPatternRangeEndpoint srcEndPoint, ITextRangeProvider* range,
-                                                  TextPatternRangeEndpoint targetEndPoint);
-    HRESULT STDMETHODCALLTYPE Select();
-    HRESULT STDMETHODCALLTYPE AddToSelection();
-    HRESULT STDMETHODCALLTYPE RemoveFromSelection();
-    HRESULT STDMETHODCALLTYPE ScrollIntoView(BOOL alignToTop);
-    HRESULT STDMETHODCALLTYPE GetChildren(SAFEARRAY** children);
+                                                  TextPatternRangeEndpoint targetEndPoint) override;
+    HRESULT STDMETHODCALLTYPE Select() override;
+    HRESULT STDMETHODCALLTYPE AddToSelection() override;
+    HRESULT STDMETHODCALLTYPE RemoveFromSelection() override;
+    HRESULT STDMETHODCALLTYPE ScrollIntoView(BOOL alignToTop) override;
+    HRESULT STDMETHODCALLTYPE GetChildren(SAFEARRAY** children) override;
 };

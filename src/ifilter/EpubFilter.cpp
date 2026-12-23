@@ -1,28 +1,27 @@
-/* Copyright 2021 the SumatraPDF project authors (see AUTHORS file).
+/* Copyright 2022 the SumatraPDF project authors (see AUTHORS file).
    License: GPLv3 */
 
-#include "utils/BaseUtil.h"
-#include "utils/ScopedWin.h"
-#include "utils/Archive.h"
-#include "utils/GdiPlusUtil.h"
-#include "utils/HtmlParserLookup.h"
-#include "utils/HtmlPullParser.h"
-#include "utils/WinUtil.h"
-#include "utils/Log.h"
+#include "base/Base.h"
+#include "base/AutoWin.h"
+#include "base/Archive.h"
+#include "base/HtmlTags.h"
+#include "base/Win.h"
 
-#include "wingui/TreeModel.h"
-#include "DisplayMode.h"
-#include "Controller.h"
+#include "gui/UIModels.h"
+
+#include "DocProperties.h"
+#include "DocController.h"
 #include "EngineBase.h"
 #include "EbookBase.h"
 #include "EbookDoc.h"
+#include "GumboHtmlParser.h"
 
 #include "FilterBase.h"
-#include "PdfFilterClsid.h"
+#include "RegistrySearchFilter.h"
 #include "EpubFilter.h"
 
 VOID EpubFilter::CleanUp() {
-    log("EpubFilter::Cleanup()\n");
+    log(StrL("EpubFilter::Cleanup()\n"));
     if (m_epubDoc) {
         delete m_epubDoc;
         m_epubDoc = nullptr;
@@ -31,27 +30,14 @@ VOID EpubFilter::CleanUp() {
 }
 
 HRESULT EpubFilter::OnInit() {
-    log("EpubFilter::OnInit()\n");
+    log(StrL("EpubFilter::OnInit()\n"));
 
     CleanUp();
 
-    // TODO: EpubDoc::CreateFromStream never returns with
-    //       m_pStream instead of a clone - why?
-
-    // load content of EPUB document into a seekable stream
-    HRESULT res;
-    AutoFree data = GetDataFromStream(m_pStream, &res);
-    if (data.empty()) {
-        return res;
-    }
-
-    auto strm = CreateStreamFromData(data.AsSpan());
-    ScopedComPtr<IStream> stream(strm);
-    if (!stream) {
+    if (str::IsNull(m_data)) {
         return E_FAIL;
     }
-
-    m_epubDoc = EpubDoc::CreateFromStream(stream);
+    m_epubDoc = EpubDoc::CreateFromData(m_data);
     if (!m_epubDoc) {
         return E_FAIL;
     }
@@ -60,127 +46,123 @@ HRESULT EpubFilter::OnInit() {
     return S_OK;
 }
 
-// copied from SumatraProperties.cpp
-static bool IsoDateParse(const WCHAR* isoDate, SYSTEMTIME* timeOut) {
-    ZeroMemory(timeOut, sizeof(SYSTEMTIME));
-    const WCHAR* end = str::Parse(isoDate, L"%4d-%2d-%2d", &timeOut->wYear, &timeOut->wMonth, &timeOut->wDay);
-    if (end) {
-        // time is optional
-        str::Parse(end, L"T%2d:%2d:%2dZ", &timeOut->wHour, &timeOut->wMinute, &timeOut->wSecond);
-    }
-    return end != nullptr;
-    // don't bother about the day of week, we won't display it anyway
+static bool PropDateToFileTime(const PropDate& d, FILETIME* ftOut) {
+    SYSTEMTIME st{};
+    st.wYear = (WORD)d.year;
+    st.wMonth = (WORD)d.month;
+    st.wDay = (WORD)d.day;
+    st.wHour = (WORD)d.hour;
+    st.wMinute = (WORD)d.minute;
+    st.wSecond = (WORD)d.second;
+    return SystemTimeToFileTime(&st, ftOut) != FALSE;
 }
 
-static WCHAR* ExtractHtmlText(EpubDoc* doc) {
-    log("ExtractHtmlText()\n");
+static WStr ExtractHtmlText(EpubDoc* doc) {
+    log(StrL("ExtractHtmlText()\n"));
 
-    auto d = doc->GetHtmlData();
-    size_t len = d.size();
+    Str d = ToStr(doc->htmlData);
+    int dataLen = d.len;
 
-    str::Str text(len / 2);
-    HtmlPullParser p(d);
+    str::Builder text;
+    text.Reserve(dataLen / 2);
+    GumboHtmlParser p(d);
     HtmlToken* t;
     Vec<HtmlTag> tagNesting;
-    while ((t = p.Next()) != nullptr && !t->IsError()) {
-        if (t->IsText() && !tagNesting.Contains(Tag_Head) && !tagNesting.Contains(Tag_Script) &&
-            !tagNesting.Contains(Tag_Style)) {
+    while ((t = p.Next()) != nullptr) {
+        if (t->IsText() && !VecContains(tagNesting, Tag_Head) && !VecContains(tagNesting, Tag_Script) &&
+            !VecContains(tagNesting, Tag_Style)) {
             // trim whitespace (TODO: also normalize within text?)
-            while (t->sLen > 0 && str::IsWs(t->s[0])) {
-                t->s++;
-                t->sLen--;
-            }
-            while (t->sLen > 0 && str::IsWs(t->s[t->sLen - 1])) {
-                t->sLen--;
-            }
-            if (t->sLen > 0) {
-                text.AppendAndFree(ResolveHtmlEntities(t->s, t->sLen));
+            Str tokText = t->s;
+            str::TrimWsBoth(tokText);
+            if (len(tokText) > 0) {
+                TempStr s = ResolveHtmlEntitiesTemp(tokText);
+                text.Append(s);
                 text.AppendChar(' ');
             }
         } else if (t->IsStartTag()) {
             // TODO: force-close tags similar to HtmlFormatter.cpp's AutoCloseOnOpen?
             if (!IsTagSelfClosing(t->tag)) {
-                tagNesting.Append(t->tag);
+                VecAppend(tagNesting, t->tag);
             }
         } else if (t->IsEndTag()) {
-            if (!IsInlineTag(t->tag) && text.size() > 0 && text.Last() == ' ') {
+            if (!IsInlineTag(t->tag) && text.LastChar() == ' ') {
                 text.RemoveLast();
-                text.Append("\r\n");
+                text.Append(StrL("\r\n"));
             }
             // when closing a tag, if the top tag doesn't match but
             // there are only potentially self-closing tags on the
             // stack between the matching tag, we pop all of them
-            if (tagNesting.Contains(t->tag)) {
-                while (tagNesting.Last() != t->tag) {
-                    tagNesting.Pop();
+            if (VecContains(tagNesting, t->tag)) {
+                while (VecLast(tagNesting) != t->tag) {
+                    VecPop(tagNesting);
                 }
             }
-            if (tagNesting.size() > 0 && tagNesting.Last() == t->tag) {
-                tagNesting.Pop();
+            if (len(tagNesting) > 0 && VecLast(tagNesting) == t->tag) {
+                VecPop(tagNesting);
             }
         }
     }
 
-    return strconv::Utf8ToWstr(text.Get());
+    return ToWStr(ToStr(text));
 }
 
 HRESULT EpubFilter::GetNextChunkValue(ChunkValue& chunkValue) {
-    log("EpubFilter::GetNextChunkValue()\n");
+    log(StrL("EpubFilter::GetNextChunkValue()\n"));
 
-    AutoFreeWstr str;
+    TempStr str;
+    WStr ws;
 
     switch (m_state) {
         case STATE_EPUB_START:
             m_state = STATE_EPUB_AUTHOR;
-            chunkValue.SetTextValue(PKEY_PerceivedType, L"document");
-            return S_OK;
+            return chunkValue.SetTextValue(PKEY_PerceivedType, L"document");
 
         case STATE_EPUB_AUTHOR:
             m_state = STATE_EPUB_TITLE;
-            str.Set(m_epubDoc->GetProperty(DocumentProperty::Author));
-            if (!str::IsEmpty(str.Get())) {
-                chunkValue.SetTextValue(PKEY_Author, str);
-                return S_OK;
+            str = GetPropValueTemp(m_epubDoc->props, DocProp::Author);
+            if (len(str) > 0) {
+                ws = ToWStrTemp(str);
+                return chunkValue.SetTextValue(PKEY_Author, ws.s);
             }
-            // fall through
+            [[fallthrough]];
 
         case STATE_EPUB_TITLE:
             m_state = STATE_EPUB_DATE;
-            str.Set(m_epubDoc->GetProperty(DocumentProperty::Title));
-            if (!str) {
-                str.Set(m_epubDoc->GetProperty(DocumentProperty::Subject));
+            str = GetPropValueTemp(m_epubDoc->props, DocProp::Title);
+            if (len(str) == 0) {
+                str = GetPropValueTemp(m_epubDoc->props, DocProp::Subject);
             }
-            if (!str::IsEmpty(str.Get())) {
-                chunkValue.SetTextValue(PKEY_Title, str);
-                return S_OK;
+            if (len(str) > 0) {
+                ws = ToWStrTemp(str);
+                return chunkValue.SetTextValue(PKEY_Title, ws.s);
             }
-            // fall through
+            [[fallthrough]];
 
         case STATE_EPUB_DATE:
             m_state = STATE_EPUB_CONTENT;
-            str.Set(m_epubDoc->GetProperty(DocumentProperty::ModificationDate));
-            if (!str) {
-                str.Set(m_epubDoc->GetProperty(DocumentProperty::CreationDate));
+            str = GetPropValueTemp(m_epubDoc->props, DocProp::ModificationDate);
+            if (len(str) == 0) {
+                str = GetPropValueTemp(m_epubDoc->props, DocProp::CreationDate);
             }
-            if (!str::IsEmpty(str.Get())) {
-                SYSTEMTIME systime;
-                if (IsoDateParse(str, &systime)) {
-                    FILETIME filetime;
-                    SystemTimeToFileTime(&systime, &filetime);
-                    chunkValue.SetFileTimeValue(PKEY_ItemDate, filetime);
-                    return S_OK;
+            if (len(str) > 0) {
+                PropDate date;
+                FILETIME filetime;
+                if (ParseIsoDate(str, &date) && PropDateToFileTime(date, &filetime)) {
+                    return chunkValue.SetFileTimeValue(PKEY_ItemDate, filetime);
                 }
             }
-            // fall through
+            [[fallthrough]];
 
         case STATE_EPUB_CONTENT:
             m_state = STATE_EPUB_END;
-            str.Set(ExtractHtmlText(m_epubDoc));
-            if (!str::IsEmpty(str.Get())) {
-                chunkValue.SetTextValue(PKEY_Search_Contents, str, CHUNK_TEXT);
-                return S_OK;
+            ws = ExtractHtmlText(m_epubDoc);
+            if (len(ws) > 0) {
+                HRESULT hr = chunkValue.SetTextValue(PKEY_Search_Contents, ws.s, CHUNK_TEXT);
+                wstr::Free(ws);
+                return hr;
             }
-            // fall through
+            wstr::Free(ws);
+            [[fallthrough]];
 
         case STATE_EPUB_END:
         default:

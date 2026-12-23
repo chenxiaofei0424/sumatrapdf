@@ -1,31 +1,36 @@
-/* Copyright 2021 the SumatraPDF project authors (see AUTHORS file).
+/* Copyright 2022 the SumatraPDF project authors (see AUTHORS file).
    License: GPLv3 */
 
-#include "utils/BaseUtil.h"
-#include "utils/ScopedWin.h"
-#include "utils/WinUtil.h"
+#include "base/Base.h"
+#include "base/AutoWin.h"
+#include "base/Win.h"
 
-#include "Annotation.h"
-#include "wingui/TreeModel.h"
-#include "DisplayMode.h"
-#include "Controller.h"
+#include "gui/UIModels.h"
+
+#include "DocProperties.h"
+#include "DocController.h"
 #include "EngineBase.h"
+#include "base/GuessFileType.h"
 #include "EngineAll.h"
 
 #include "FilterBase.h"
-#include "PdfFilterClsid.h"
+#include "RegistrySearchFilter.h"
 #include "PdfFilter.h"
 
-#include "utils/Log.h"
+struct EBookUI;
+EBookUI* GetEBookUI() {
+    return nullptr;
+}
 
-void _submitDebugReportIfFunc(__unused bool cond, __unused const char* condStr) {
-    // no-op implementation to satisfy SubmitBugReport()
+struct FileEBookUI;
+FileEBookUI* GetFileEBookUI(Str) {
+    return nullptr;
 }
 
 VOID PdfFilter::CleanUp() {
     logf("PdfFilter::Cleanup()\n");
     if (m_pdfEngine) {
-        delete m_pdfEngine;
+        m_pdfEngine->Release();
         m_pdfEngine = nullptr;
     }
     m_state = PdfFilterState::End;
@@ -35,23 +40,10 @@ HRESULT PdfFilter::OnInit() {
     logf("PdfFilter::OnInit()\n");
     CleanUp();
 
-    // TODO: EngineMupdf::CreateFromStream never returns with
-    //       m_pStream instead of a clone - why?
-
-    // load content of PDF document into a seekable stream
-    HRESULT res;
-    AutoFree data = GetDataFromStream(m_pStream, &res);
-    if (data.empty()) {
-        return res;
-    }
-
-    auto strm = CreateStreamFromData(data.AsSpan());
-    ScopedComPtr<IStream> stream(strm);
-    if (!stream) {
+    if (str::IsNull(m_data)) {
         return E_FAIL;
     }
-
-    m_pdfEngine = CreateEngineMupdfFromStream(stream, "foo.pdf");
+    m_pdfEngine = CreateEngineMupdfFromData(m_data, StrL("foo.pdf"), nullptr);
     if (!m_pdfEngine) {
         return E_FAIL;
     }
@@ -61,98 +53,88 @@ HRESULT PdfFilter::OnInit() {
     return S_OK;
 }
 
-// copied from SumatraProperties.cpp
-static bool PdfDateParse(const WCHAR* pdfDate, SYSTEMTIME* timeOut) {
-    ZeroMemory(timeOut, sizeof(SYSTEMTIME));
-    // "D:" at the beginning is optional
-    if (str::StartsWith(pdfDate, L"D:")) {
-        pdfDate += 2;
-    }
-    return str::Parse(pdfDate,
-                      L"%4d%2d%2d"
-                      L"%2d%2d%2d",
-                      &timeOut->wYear, &timeOut->wMonth, &timeOut->wDay, &timeOut->wHour, &timeOut->wMinute,
-                      &timeOut->wSecond) != nullptr;
-    // don't bother about the day of week, we won't display it anyway
+static bool PropDateToFileTime(const PropDate& d, FILETIME* ftOut) {
+    SYSTEMTIME st{};
+    st.wYear = (WORD)d.year;
+    st.wMonth = (WORD)d.month;
+    st.wDay = (WORD)d.day;
+    st.wHour = (WORD)d.hour;
+    st.wMinute = (WORD)d.minute;
+    st.wSecond = (WORD)d.second;
+    return SystemTimeToFileTime(&st, ftOut) != FALSE;
 }
 
 // Start, Author, Title, Date, Content, End
 
-static const char* PdfFilterStateToStr(PdfFilterState state) {
-    const char* res = seqstrings::IdxToStr(kPdfFilterStateStrs, (int)state);
-    return res ? res : "uknown";
+static Str PdfFilterStateToStr(PdfFilterState state) {
+    Str res = SeqStrByIndex(kPdfFilterStateStrs, (int)state);
+    return res ? res : StrL("unknown");
 }
 
 HRESULT PdfFilter::GetNextChunkValue(ChunkValue& chunkValue) {
-    const char* stateStr = PdfFilterStateToStr(m_state);
+    Str stateStr = PdfFilterStateToStr(m_state);
     logf("PdfFilter::GetNextChunkValue(), state: %s (%d)\n", stateStr, (int)m_state);
-    WCHAR* prop{nullptr};
-
+    Str prop;
+    WStr ws;
     switch (m_state) {
         case PdfFilterState::Start:
             m_state = PdfFilterState::Author;
-            chunkValue.SetTextValue(PKEY_PerceivedType, L"document");
-            return S_OK;
+            return chunkValue.SetTextValue(PKEY_PerceivedType, L"document");
 
         case PdfFilterState::Author:
             m_state = PdfFilterState::Title;
-            prop = m_pdfEngine->GetProperty(DocumentProperty::Author);
-            if (!str::IsEmpty(prop)) {
-                chunkValue.SetTextValue(PKEY_Author, prop);
-                str::FreePtr(&prop);
-                return S_OK;
+            prop = m_pdfEngine->GetPropertyTemp(DocProp::Author);
+            if (len(prop) > 0) {
+                ws = ToWStrTemp(prop);
+                return chunkValue.SetTextValue(PKEY_Author, ws.s);
             }
-            str::FreePtr(&prop);
 
             [[fallthrough]];
 
         case PdfFilterState::Title:
             m_state = PdfFilterState::Date;
-            prop = m_pdfEngine->GetProperty(DocumentProperty::Title);
-            if (!prop) {
-                prop = m_pdfEngine->GetProperty(DocumentProperty::Subject);
+            prop = m_pdfEngine->GetPropertyTemp(DocProp::Title);
+            if (len(prop) == 0) {
+                prop = m_pdfEngine->GetPropertyTemp(DocProp::Subject);
             }
-            if (!str::IsEmpty(prop)) {
-                chunkValue.SetTextValue(PKEY_Title, prop);
-                str::FreePtr(&prop);
-                return S_OK;
+            if (len(prop) > 0) {
+                ws = ToWStrTemp(prop);
+                return chunkValue.SetTextValue(PKEY_Title, ws.s);
             }
-            str::FreePtr(&prop);
 
             [[fallthrough]];
 
         case PdfFilterState::Date:
             m_state = PdfFilterState::Content;
-            prop = m_pdfEngine->GetProperty(DocumentProperty::ModificationDate);
-            if (!prop) {
-                prop = m_pdfEngine->GetProperty(DocumentProperty::CreationDate);
+            prop = m_pdfEngine->GetPropertyTemp(DocProp::ModificationDate);
+            if (len(prop) == 0) {
+                prop = m_pdfEngine->GetPropertyTemp(DocProp::CreationDate);
             }
-            if (!str::IsEmpty(prop)) {
-                SYSTEMTIME systime;
+            if (len(prop) > 0) {
+                PropDate date;
                 FILETIME filetime;
-                if (PdfDateParse(prop, &systime) && SystemTimeToFileTime(&systime, &filetime)) {
-                    chunkValue.SetFileTimeValue(PKEY_ItemDate, filetime);
-                    str::FreePtr(&prop);
-                    return S_OK;
+                if (ParsePdfDate(prop, &date) && PropDateToFileTime(date, &filetime)) {
+                    return chunkValue.SetFileTimeValue(PKEY_ItemDate, filetime);
                 }
             }
-            str::FreePtr(&prop);
 
             [[fallthrough]];
 
         case PdfFilterState::Content:
             while (++m_iPageNo <= m_pdfEngine->PageCount()) {
                 PageText pageText = m_pdfEngine->ExtractPageText(m_iPageNo);
-                if (str::IsEmpty(pageText.text)) {
+                if (len(pageText.text) == 0) {
                     FreePageText(&pageText);
                     continue;
                 }
-                prop = pageText.text;
-                WCHAR* str = str::Replace(prop, L"\n", L"\r\n");
-                chunkValue.SetTextValue(PKEY_Search_Contents, str, CHUNK_TEXT);
-                str::FreePtr(&str);
+                // IFilter text is CRLF; extraction uses \n. CHUNK_EOP: each
+                // page is its own paragraph so the indexer doesn't glue pages
+                // together (#4859).
+                TempStr crlfText = str::LFToCRLFTemp(pageText.text);
+                TempWStr text = ToWStrTemp(crlfText);
+                HRESULT hr = chunkValue.SetTextValue(PKEY_Search_Contents, text.s, CHUNK_TEXT, 0, 0, 0, CHUNK_EOP);
                 FreePageText(&pageText);
-                return S_OK;
+                return hr;
             }
             m_state = PdfFilterState::End;
 

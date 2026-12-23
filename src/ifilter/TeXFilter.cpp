@@ -1,29 +1,32 @@
-﻿/* Copyright 2021 the SumatraPDF project authors (see AUTHORS file).
+/* Copyright 2022 the SumatraPDF project authors (see AUTHORS file).
    License: GPLv3 */
 
-#include "utils/BaseUtil.h"
-#include "utils/WinUtil.h"
+#include "base/Base.h"
+#include "base/Win.h"
 
 #include "FilterBase.h"
-#include "PdfFilterClsid.h"
+#include "RegistrySearchFilter.h"
 #include "TeXFilter.h"
 
 HRESULT TeXFilter::OnInit() {
-    if (!m_pData) {
-        // load content of LaTeX file into m_pData
-        HRESULT res;
-        AutoFree data = GetDataFromStream(m_pStream, &res);
-        if (data.empty()) {
-            return res;
-        }
+    // m_data changes when Load() is called again
+    CleanUp();
+    if (str::IsNull(m_data)) {
+        return E_FAIL;
+    }
 
-        m_pData = strconv::StrToWstr(data.data, CP_ACP);
-        m_pBuffer = AllocArray<WCHAR>(data.size() + 1);
+    Str raw = m_data;
+    bool hasUtf8Bom = str::TrimPrefix(raw, StrL("\xEF\xBB\xBF"));
+    const u8* s = (const u8*)raw.s;
+    const u8* end = s + len(raw);
+    bool isUtf8 = hasUtf8Bom || isLegalUTF8String(&s, end);
+    WStr wdata = isUtf8 ? ToWStr(raw) : strconv::StrCPToWStr(raw, CP_ACP);
+    m_pData = wdata.s;
+    m_pBuffer = AllocArray<WCHAR>(wdata.len + 1);
 
-        if (!m_pData || !m_pBuffer) {
-            CleanUp();
-            return E_OUTOFMEMORY;
-        }
+    if (!m_pData || !m_pBuffer) {
+        CleanUp();
+        return E_OUTOFMEMORY;
     }
 
     m_state = STATE_TEX_START;
@@ -34,7 +37,7 @@ HRESULT TeXFilter::OnInit() {
 }
 
 #define iscmdchar(c) (iswalnum(c) || (c) == '_')
-#define skipspace(pc) for (; str::IsWs(*(pc)) && *(pc) != '\n'; (pc)++)
+#define skipspace(pc) for (; wstr::IsWs(*(pc)) && *(pc) != '\n'; (pc)++)
 #define skipcomment(pc) while (*(pc) && *(pc)++ != '\n')
 
 // appends a new line, if the last character isn't one already
@@ -46,14 +49,14 @@ static inline void addsingleNL(WCHAR* base, WCHAR** cur) {
 
 // appends a space, if the last character isn't one already
 static inline void addsinglespace(WCHAR* base, WCHAR** cur) {
-    if (*cur > base && !str::IsWs(*(*cur - 1))) {
+    if (*cur > base && !wstr::IsWs(*(*cur - 1))) {
         *(*cur)++ = ' ';
     }
 }
 
 // extracts a text block contained within a pair of braces
 // (may contain nested braces)
-WCHAR* TeXFilter::ExtractBracedBlock() {
+WStr TeXFilter::ExtractBracedBlock() {
     m_iDepth++;
 
     WCHAR* result = m_pBuffer + (m_pPtr - m_pData);
@@ -67,14 +70,36 @@ WCHAR* TeXFilter::ExtractBracedBlock() {
                 // skip all LaTeX/TeX commands
                 if (iscmdchar(*m_pPtr)) {
                     // ignore the content of \begin{...} and \end{...}
-                    if (str::StartsWith(m_pPtr, L"begin{") || str::StartsWith(m_pPtr, L"end{")) {
-                        m_pPtr = wcschr(m_pPtr, '{') + 1;
-                        ExtractBracedBlock();
+                    if (wstr::StartsWith(m_pPtr, WStrL(L"begin{"))) {
+                        m_pPtr += 6;
+                        int depth = 1;
+                        while (*m_pPtr && depth > 0) {
+                            if (*m_pPtr == '{') {
+                                depth++;
+                            } else if (*m_pPtr == '}') {
+                                depth--;
+                            }
+                            m_pPtr++;
+                        }
+                        addsingleNL(result, &rptr);
+                        break;
+                    }
+                    if (wstr::StartsWith(m_pPtr, WStrL(L"end{"))) {
+                        m_pPtr += 4;
+                        int depth = 1;
+                        while (*m_pPtr && depth > 0) {
+                            if (*m_pPtr == '{') {
+                                depth++;
+                            } else if (*m_pPtr == '}') {
+                                depth--;
+                            }
+                            m_pPtr++;
+                        }
                         addsingleNL(result, &rptr);
                         break;
                     }
                     // convert \item to a single dash
-                    if (str::StartsWith(m_pPtr, L"item") && !iscmdchar(*(m_pPtr + 4))) {
+                    if (wstr::StartsWith(m_pPtr, WStrL(L"item")) && !iscmdchar(*(m_pPtr + 4))) {
                         m_pPtr += 4;
                         addsingleNL(result, &rptr);
                         *rptr++ = '-';
@@ -85,8 +110,11 @@ WCHAR* TeXFilter::ExtractBracedBlock() {
                     }
                     skipspace(m_pPtr);
                     // ignore command parameters in brackets
-                    if (*m_pPtr == '[' && wcschr(m_pPtr, ']')) {
-                        m_pPtr = wcschr(m_pPtr, ']') + 1;
+                    if (*m_pPtr == '[') {
+                        WCHAR* endBracket = wcschr(m_pPtr, L']');
+                        if (endBracket) {
+                            m_pPtr = endBracket + 1;
+                        }
                     }
                     break;
                 }
@@ -112,17 +140,17 @@ WCHAR* TeXFilter::ExtractBracedBlock() {
                     break;
                 }
                 // TODO: handle more international characters
-                if (str::StartsWith(m_pPtr, L"'e")) {
+                if (wstr::StartsWith(m_pPtr, WStrL(L"'e"))) {
                     *rptr++ = L'é';
                     m_pPtr += 2;
                     break;
                 }
-                if (str::StartsWith(m_pPtr, L"`e")) {
+                if (wstr::StartsWith(m_pPtr, WStrL(L"`e"))) {
                     *rptr++ = L'è';
                     m_pPtr += 2;
                     break;
                 }
-                if (str::StartsWith(m_pPtr, L"`a")) {
+                if (wstr::StartsWith(m_pPtr, WStrL(L"`a"))) {
                     *rptr++ = L'à';
                     m_pPtr += 2;
                     break;
@@ -133,6 +161,10 @@ WCHAR* TeXFilter::ExtractBracedBlock() {
                 m_pPtr++;
                 /* fall through */
             case '"':
+                // a trailing " must not step past the terminating NUL
+                if (!*m_pPtr) {
+                    break;
+                }
                 // TODO: handle more international characters
                 switch (*m_pPtr++) {
                     case 'a':
@@ -171,12 +203,17 @@ WCHAR* TeXFilter::ExtractBracedBlock() {
                     addsinglespace(result, &rptr);
                 }
                 break;
-            case '[':
-                // ignore command parameters in brackets
-                if (wcschr(m_pPtr, ']') && wcschr(m_pPtr, ']') < wcschr(m_pPtr, '\n')) {
-                    m_pPtr = wcschr(m_pPtr, ']') + 1;
+            case '[': {
+                // ignore command parameters in brackets on the same line
+                WCHAR* p = m_pPtr;
+                while (*p && *p != L']' && *p != L'\n') {
+                    p++;
+                }
+                if (*p == L']') {
+                    m_pPtr = p + 1;
                 }
                 break;
+            }
             case '%':
                 skipcomment(m_pPtr);
                 break;
@@ -193,9 +230,10 @@ WCHAR* TeXFilter::ExtractBracedBlock() {
                     m_pPtr++;
                     break;
                 }
+                [[fallthrough]];
             default:
                 m_pPtr--;
-                if (str::IsWs(*m_pPtr)) {
+                if (wstr::IsWs(*m_pPtr)) {
                     addsinglespace(result, &rptr);
                     m_pPtr++;
                     break;
@@ -209,10 +247,13 @@ WCHAR* TeXFilter::ExtractBracedBlock() {
         m_pPtr++;
     }
     *rptr = '\0';
-    return result;
+    return WStr(result, (int)(rptr - result));
 }
 
 HRESULT TeXFilter::GetNextChunkValue(ChunkValue& chunkValue) {
+    if (!m_pPtr) {
+        return FILTER_E_END_OF_CHUNKS;
+    }
     WCHAR *start, *end;
 
 ContinueParsing:
@@ -228,8 +269,7 @@ ContinueParsing:
     switch (m_state) {
         case STATE_TEX_START:
             m_state = STATE_TEX_PREAMBLE;
-            chunkValue.SetTextValue(PKEY_PerceivedType, L"document");
-            return S_OK;
+            return chunkValue.SetTextValue(PKEY_PerceivedType, L"document");
         case STATE_TEX_PREAMBLE:
             // the preamble (i.e. everything before \begin{document}) may contain
             // \author{...} and \title{...} commands
@@ -265,18 +305,20 @@ ContinueParsing:
             }
             m_pPtr++;
 
-            if (!wcsncmp(start, L"author", end - start) || !wcsncmp(start, L"title", end - start)) {
-                chunkValue.SetTextValue(*start == 'a' ? PKEY_Author : PKEY_Title, ExtractBracedBlock());
-                return S_OK;
-            }
+            {
+                int cmdLen = (int)(end - start);
+                WStr cmd(start, cmdLen);
+                if (wstr::Eq(cmd, WStrL(L"author")) || wstr::Eq(cmd, WStrL(L"title"))) {
+                    return chunkValue.SetTextValue(*start == 'a' ? PKEY_Author : PKEY_Title, ExtractBracedBlock().s);
+                }
 
-            if (!wcsncmp(start, L"begin", end - start) && str::Eq(ExtractBracedBlock(), L"document")) {
-                m_state = STATE_TEX_CONTENT;
+                if (wstr::Eq(cmd, WStrL(L"begin")) && wstr::Eq(ExtractBracedBlock(), WStrL(L"document"))) {
+                    m_state = STATE_TEX_CONTENT;
+                }
             }
             goto ContinueParsing;
         case STATE_TEX_CONTENT:
-            chunkValue.SetTextValue(PKEY_Search_Contents, ExtractBracedBlock(), CHUNK_TEXT);
-            return S_OK;
+            return chunkValue.SetTextValue(PKEY_Search_Contents, ExtractBracedBlock().s, CHUNK_TEXT);
         default:
             return FILTER_E_END_OF_CHUNKS;
     }
